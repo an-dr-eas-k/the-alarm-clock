@@ -1,13 +1,17 @@
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import threading
 from core.infrastructure.event_bus import EventBus
 from core.infrastructure.events_infrastructure import (
     ButtonDirection,
     DeviceName,
     HwButtonEvent,
+    HwButtonLongPressEvent,
     HwRotaryEvent,
     RotaryDirection,
 )
+
+LONG_PRESS_DURATION: float = 1.5  # seconds
 
 logger = logging.getLogger("tac.core.infrastructure.rpi_gpio")
 
@@ -18,16 +22,30 @@ mode_button_gpio: int = 12
 invoke_button_gpio: int = 1
 
 
-class RPiGPIOManager:
+class GPIODeviceBase:
+    """Lazily imports RPi.GPIO (rpi-lgpio backend) in BCM mode; tolerates its absence off-Pi."""
 
-    executor: ThreadPoolExecutor
-    gpio_callbacks = {}
+    _gpio_module_cache = None
 
     @property
     def _gpio_module(self):
-        from RPi import GPIO  # type: ignore
+        if self._gpio_module_cache is None:
+            try:
+                from RPi import GPIO  # type: ignore
 
-        return GPIO
+                GPIO.setmode(GPIO.BCM)
+                self._gpio_module_cache = GPIO
+            except (ImportError, RuntimeError):
+                logger.warning(
+                    "RPi.GPIO not available, GPIO features disabled", exc_info=True
+                )
+        return self._gpio_module_cache
+
+
+class RPiGPIOManager(GPIODeviceBase):
+
+    executor: ThreadPoolExecutor
+    gpio_callbacks = {}
 
     def __init__(self, executor: ThreadPoolExecutor):
         self.executor = executor
@@ -37,11 +55,13 @@ class RPiGPIOManager:
         self.gpio_callbacks[pin_num] = callback
 
     def setup(self):
-        self._gpio_module.setmode(self._gpio_module.BCM)
         configured_pins = self.gpio_callbacks.keys()
         logger.info(f"Configuring gpio pins: {configured_pins}")
 
         for pin in configured_pins:
+            logger.info(
+                "GPIO%d: input, pull-up, edge detection BOTH, bouncetime 2ms", pin
+            )
             self._gpio_module.setup(
                 pin, self._gpio_module.IN, pull_up_down=self._gpio_module.PUD_UP
             )
@@ -54,15 +74,37 @@ class RPiGPIOManager:
             )
 
     def callback_wrapper(self, channel):
-        all_pin_values = self.read_all_pins()
-        logger.debug(
-            f"GPIO event detected on channel {channel}, pin values: {all_pin_values}"
-        )
-        self.executor.submit(
-            self.gpio_callbacks[channel],
-            bool(all_pin_values[channel]),
-            all_pin_values,
-        )
+        try:
+            all_pin_values = self.read_all_pins()
+            logger.debug(
+                "GPIO edge on GPIO%s (level now %s), all pin values: %s",
+                channel,
+                all_pin_values.get(channel),
+                all_pin_values,
+            )
+            callback = self.gpio_callbacks.get(channel)
+            if callback is None:
+                logger.warning("GPIO edge on GPIO%s without registered callback", channel)
+                return
+            future = self.executor.submit(
+                callback,
+                bool(all_pin_values[channel]),
+                all_pin_values,
+            )
+            future.add_done_callback(
+                lambda f, ch=channel: self._log_callback_failure(ch, f)
+            )
+        except Exception:
+            logger.exception("GPIO event handling failed for GPIO%s", channel)
+
+    @staticmethod
+    def _log_callback_failure(channel, future):
+        # exceptions raised in executor tasks are otherwise swallowed silently
+        exc = future.exception()
+        if exc is not None:
+            logger.error(
+                "callback for GPIO%s raised an exception", channel, exc_info=exc
+            )
 
     def read_all_pins(self):
         pin_values = {}
@@ -82,6 +124,7 @@ class GPIOInputManager:
         super().__init__()
         self.gpio_manager = gpio_manager
         self.event_bus = event_bus
+        self._long_press_timers: dict[DeviceName, threading.Timer] = {}
 
         self.gpio_manager.add_callback(mode_button_gpio, self._mode_button_callback)
         self.gpio_manager.add_callback(invoke_button_gpio, self._invoke_button_callback)
@@ -142,20 +185,46 @@ class GPIOInputManager:
         self.last_states[1] = self.last_states[0]
         self.last_states[0] = state
 
+    def _start_long_press_timer(self, device_name: DeviceName):
+        self._cancel_long_press_timer(device_name)
+        t = threading.Timer(
+            LONG_PRESS_DURATION, self._emit_long_press, args=[device_name]
+        )
+        self._long_press_timers[device_name] = t
+        t.start()
+
+    def _cancel_long_press_timer(self, device_name: DeviceName):
+        timer = self._long_press_timers.pop(device_name, None)
+        if timer:
+            timer.cancel()
+
+    def _emit_long_press(self, device_name: DeviceName):
+        self._long_press_timers.pop(device_name, None)
+        logger.info(f"Long press detected on {device_name}")
+        self.event_bus.emit(HwButtonLongPressEvent(device_name=device_name))
+
     def _mode_button_callback(self, pin_value: bool, _=None):
-        logger.debug("Mode button state changed")
+        direction = ButtonDirection.DOWN if not pin_value else ButtonDirection.UP
+        logger.info(
+            "mode button %s (pin value: %s)", direction.name, pin_value
+        )
+        if direction == ButtonDirection.DOWN:
+            self._start_long_press_timer(DeviceName.MODE_BUTTON)
+        else:
+            self._cancel_long_press_timer(DeviceName.MODE_BUTTON)
         self.event_bus.emit(
-            HwButtonEvent(
-                device_name=DeviceName.MODE_BUTTON,
-                direction=ButtonDirection.DOWN if not pin_value else ButtonDirection.UP,
-            )
+            HwButtonEvent(device_name=DeviceName.MODE_BUTTON, direction=direction)
         )
 
     def _invoke_button_callback(self, pin_value: bool, _=None):
-        logger.debug("Invoke button state changed")
+        direction = ButtonDirection.DOWN if not pin_value else ButtonDirection.UP
+        logger.info(
+            "invoke button %s (pin value: %s)", direction.name, pin_value
+        )
+        if direction == ButtonDirection.DOWN:
+            self._start_long_press_timer(DeviceName.INVOKE_BUTTON)
+        else:
+            self._cancel_long_press_timer(DeviceName.INVOKE_BUTTON)
         self.event_bus.emit(
-            HwButtonEvent(
-                device_name=DeviceName.INVOKE_BUTTON,
-                direction=ButtonDirection.DOWN if not pin_value else ButtonDirection.UP,
-            )
+            HwButtonEvent(device_name=DeviceName.INVOKE_BUTTON, direction=direction)
         )
