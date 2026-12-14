@@ -5,7 +5,6 @@ import ssl
 import traceback
 from urllib.request import Request, urlopen
 
-
 logger = logging.getLogger("tac.network")
 
 

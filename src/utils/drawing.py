@@ -270,7 +270,9 @@ class PresentationFontSingleton:
         self._font_cache[font_path].seek(0)
         return self._font_cache[font_path]
 
-    def _get_cached_font_family(self, font_path: str, size: int, weight: int) -> QtGui.QFont:
+    def _get_cached_font_family(
+        self, font_path: str, size: int, weight: int
+    ) -> QtGui.QFont:
         font_key = f"{font_path}/{size}/{weight}"
         if font_key not in self._font_family_cache:
             id = QtGui.QFontDatabase.addApplicationFont(font_path)
@@ -278,8 +280,9 @@ class PresentationFontSingleton:
                 families = QtGui.QFontDatabase.applicationFontFamilies(id)
                 if families:
                     family = families[0]
-                    self._font_family_cache[font_key] = QtGui.QFont(family, size, weight)
-                     
+                    self._font_family_cache[font_key] = QtGui.QFont(
+                        family, size, weight
+                    )
 
         if font_key in self._font_family_cache:
             return self._font_family_cache[font_key]
@@ -304,4 +307,6 @@ class PresentationFont:
             raise e
 
     def get_font_family(font_path: str, size: int, weight: int) -> QtGui.QFont:
-        return PresentationFontSingleton()._get_cached_font_family(font_path, size, weight)
+        return PresentationFontSingleton()._get_cached_font_family(
+            font_path, size, weight
+        )

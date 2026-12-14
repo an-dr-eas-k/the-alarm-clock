@@ -12,7 +12,6 @@ from core.infrastructure.i2c_devices import (
 )
 import logging
 
-
 logger = logging.getLogger("tac.core.infrastructure.mcp.rotary_encoder")
 
 

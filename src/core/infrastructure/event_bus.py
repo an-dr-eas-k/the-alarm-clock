@@ -6,7 +6,6 @@ from typing import Callable, Dict, List, Type
 from dataclasses import dataclass
 from uuid import uuid4
 
-
 logger = logging.getLogger("tac.core.infrastructure.event_bus")
 
 

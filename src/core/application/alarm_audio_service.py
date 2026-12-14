@@ -137,7 +137,10 @@ class AlarmAudioService(BasicAudioService):
             )
         )
 
-        if event.alarm_definition.is_onetime() and event.alarm_definition.id != FAILED_ALARM_ID:
+        if (
+            event.alarm_definition.is_onetime()
+            and event.alarm_definition.id != FAILED_ALARM_ID
+        ):
             self.alarm_clock_context.config.remove_alarm_definition(
                 event.alarm_definition.id
             )

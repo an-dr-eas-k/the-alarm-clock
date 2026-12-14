@@ -45,7 +45,9 @@ class ClockAppTestCase(unittest.TestCase):
         self.container.argument_args.return_value.software = not on_hardware
 
     def run_go(self):
-        with self.assertRaises(SystemExit) as ctx, self.assertLogs("tac.app_clock", "INFO"):
+        with self.assertRaises(SystemExit) as ctx, self.assertLogs(
+            "tac.app_clock", "INFO"
+        ):
             self.app.go()
         return ctx.exception.code
 
@@ -88,8 +90,8 @@ class GoOnHardwareTest(ClockAppTestCase):
     def setUp(self):
         super().setUp()
         self.set_hardware(True)
-        self.container.alarm_audio_service.return_value.scheduler_service.shutdown.side_effect = (
-            lambda: self.order.append("scheduler_shutdown")
+        self.container.alarm_audio_service.return_value.scheduler_service.shutdown.side_effect = lambda: self.order.append(
+            "scheduler_shutdown"
         )
 
     def test_exits_with_status_zero(self):
@@ -119,12 +121,16 @@ class GoOnHardwareTest(ClockAppTestCase):
         self.container.speaker.assert_called_once_with()
         self.container.hardware_input_handler.assert_called_once_with()
         context = self.container.alarm_clock_context.return_value
-        self.assertIs(context.mode_coordinator, self.container.mode_coordinator.return_value)
+        self.assertIs(
+            context.mode_coordinator, self.container.mode_coordinator.return_value
+        )
 
     def test_emits_startup_events_in_order(self):
         self.run_go()
 
-        events = [c.args[0] for c in self.container.event_bus.return_value.emit.call_args_list]
+        events = [
+            c.args[0] for c in self.container.event_bus.return_value.emit.call_args_list
+        ]
         self.assertEqual(
             [type(e) for e in events],
             [ConfigChangedEvent, PlaybackChangedEvent, StartupFinishedEvent],
@@ -138,7 +144,12 @@ class GoOnHardwareTest(ClockAppTestCase):
         self.run_go()
         self.assertEqual(
             self.order[:4],
-            ["ConfigChangedEvent", "PlaybackChangedEvent", "StartupFinishedEvent", "loop"],
+            [
+                "ConfigChangedEvent",
+                "PlaybackChangedEvent",
+                "StartupFinishedEvent",
+                "loop",
+            ],
         )
 
     def test_cleans_up_hardware_after_loop_ends(self):
@@ -148,7 +159,9 @@ class GoOnHardwareTest(ClockAppTestCase):
         self.run_go()
 
         self.assertEqual(self.order[-2:], ["scheduler_shutdown", "gpio_cleanup"])
-        self.assertEqual(self.order.index("loop") + 1, self.order.index("scheduler_shutdown"))
+        self.assertEqual(
+            self.order.index("loop") + 1, self.order.index("scheduler_shutdown")
+        )
         self.container.mcp_manager.assert_not_called()
 
 

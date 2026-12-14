@@ -116,7 +116,9 @@ class RPiGPIOManager(GPIODeviceBase):
             )
             callback = self.gpio_callbacks.get(channel)
             if callback is None:
-                logger.warning("GPIO edge on GPIO%s without registered callback", channel)
+                logger.warning(
+                    "GPIO edge on GPIO%s without registered callback", channel
+                )
                 return
             future = self.executor.submit(
                 callback,
@@ -158,12 +160,8 @@ class GPIOInputManager:
 
         self.gpio_manager.add_callback(mode_button_gpio, self._mode_button_callback)
         self.gpio_manager.add_callback(invoke_button_gpio, self._invoke_button_callback)
-        self.gpio_manager.add_level_callback(
-            rotary_encoder_a_gpio, self._rotary_edge
-        )
-        self.gpio_manager.add_level_callback(
-            rotary_encoder_b_gpio, self._rotary_edge
-        )
+        self.gpio_manager.add_level_callback(rotary_encoder_a_gpio, self._rotary_edge)
+        self.gpio_manager.add_level_callback(rotary_encoder_b_gpio, self._rotary_edge)
 
         self.gpio_manager.setup()
 
@@ -224,9 +222,7 @@ class GPIOInputManager:
 
     def _mode_button_callback(self, pin_value: bool, _=None):
         direction = ButtonDirection.DOWN if not pin_value else ButtonDirection.UP
-        logger.info(
-            "mode button %s (pin value: %s)", direction.name, pin_value
-        )
+        logger.info("mode button %s (pin value: %s)", direction.name, pin_value)
         if direction == ButtonDirection.DOWN:
             self._start_long_press_timer(DeviceName.MODE_BUTTON)
         else:
@@ -237,9 +233,7 @@ class GPIOInputManager:
 
     def _invoke_button_callback(self, pin_value: bool, _=None):
         direction = ButtonDirection.DOWN if not pin_value else ButtonDirection.UP
-        logger.info(
-            "invoke button %s (pin value: %s)", direction.name, pin_value
-        )
+        logger.info("invoke button %s (pin value: %s)", direction.name, pin_value)
         if direction == ButtonDirection.DOWN:
             self._start_long_press_timer(DeviceName.INVOKE_BUTTON)
         else:
