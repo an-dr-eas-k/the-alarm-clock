@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 import logging
 import threading
 from core.infrastructure.event_bus import EventBus
@@ -50,9 +51,15 @@ class RPiGPIOManager(GPIODeviceBase):
     def __init__(self, executor: ThreadPoolExecutor):
         self.executor = executor
         self.gpio_callbacks = {}
+        self._serialized_callback_pins = set()
+        self._callback_queues = {}
+        self._active_callback_queues = set()
+        self._callback_queue_lock = threading.Lock()
 
-    def add_callback(self, pin_num, callback):
+    def add_callback(self, pin_num, callback, *, serialized=False):
         self.gpio_callbacks[pin_num] = callback
+        if serialized:
+            self._serialized_callback_pins.add(pin_num)
 
     def setup(self):
         configured_pins = self.gpio_callbacks.keys()
@@ -86,6 +93,11 @@ class RPiGPIOManager(GPIODeviceBase):
             if callback is None:
                 logger.warning("GPIO edge on GPIO%s without registered callback", channel)
                 return
+            if channel in self._serialized_callback_pins:
+                self._enqueue_serialized_callback(
+                    channel, callback, bool(all_pin_values[channel]), all_pin_values
+                )
+                return
             future = self.executor.submit(
                 callback,
                 bool(all_pin_values[channel]),
@@ -96,6 +108,35 @@ class RPiGPIOManager(GPIODeviceBase):
             )
         except Exception:
             logger.exception("GPIO event handling failed for GPIO%s", channel)
+
+    def _enqueue_serialized_callback(self, channel, callback, pin_value, pin_values):
+        with self._callback_queue_lock:
+            queue = self._callback_queues.setdefault(channel, deque())
+            queue.append((callback, pin_value, pin_values))
+            if channel in self._active_callback_queues:
+                return
+            self._active_callback_queues.add(channel)
+
+        try:
+            self.executor.submit(self._drain_callback_queue, channel)
+        except Exception:
+            with self._callback_queue_lock:
+                self._active_callback_queues.discard(channel)
+            logger.exception("failed to schedule serialized GPIO%s callback", channel)
+
+    def _drain_callback_queue(self, channel):
+        while True:
+            with self._callback_queue_lock:
+                queue = self._callback_queues[channel]
+                if not queue:
+                    self._active_callback_queues.remove(channel)
+                    return
+                callback, pin_value, pin_values = queue.popleft()
+
+            try:
+                callback(pin_value, pin_values)
+            except Exception:
+                logger.exception("callback for GPIO%s raised an exception", channel)
 
     @staticmethod
     def _log_callback_failure(channel, future):
@@ -129,7 +170,7 @@ class GPIOInputManager:
         self.gpio_manager.add_callback(mode_button_gpio, self._mode_button_callback)
         self.gpio_manager.add_callback(invoke_button_gpio, self._invoke_button_callback)
         self.gpio_manager.add_callback(
-            rotary_encoder_a_gpio, self._rotary_encoder_callback
+            rotary_encoder_a_gpio, self._rotary_encoder_callback, serialized=True
         )
         self.gpio_manager.add_callback(rotary_encoder_b_gpio, lambda v, p: {})
 

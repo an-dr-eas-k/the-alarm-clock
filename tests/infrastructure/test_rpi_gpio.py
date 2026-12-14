@@ -1,7 +1,8 @@
 import sys
 import logging
+import threading
 import unittest
-from concurrent.futures import Executor, Future
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from unittest import mock
 
 from core.infrastructure import rpi_gpio
@@ -159,6 +160,45 @@ class TestRPiGPIOManager(unittest.TestCase):
         callback.assert_called_once_with(False, {5: 0, 6: 1})
         other.assert_not_called()
         self.assertEqual(1, len(self.executor.submitted))
+
+    def test_serialized_callbacks_run_in_order_without_overlapping(self):
+        first_started = threading.Event()
+        release_first = threading.Event()
+        callbacks_finished = threading.Event()
+        state_lock = threading.Lock()
+        observed_values = []
+        active_callbacks = 0
+        maximum_active_callbacks = 0
+
+        def callback(pin_value, pin_values):
+            nonlocal active_callbacks, maximum_active_callbacks
+            with state_lock:
+                active_callbacks += 1
+                maximum_active_callbacks = max(
+                    maximum_active_callbacks, active_callbacks
+                )
+            if not pin_value:
+                first_started.set()
+                release_first.wait(timeout=1)
+            with state_lock:
+                observed_values.append(pin_values[5])
+                active_callbacks -= 1
+                if len(observed_values) == 2:
+                    callbacks_finished.set()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            self.manager.executor = executor
+            self.manager.add_callback(5, callback, serialized=True)
+            self.pin_values[5] = 0
+            self.manager.callback_wrapper(5)
+            self.assertTrue(first_started.wait(timeout=1))
+            self.pin_values[5] = 1
+            self.manager.callback_wrapper(5)
+            release_first.set()
+            self.assertTrue(callbacks_finished.wait(timeout=1))
+
+        self.assertEqual([0, 1], observed_values)
+        self.assertEqual(1, maximum_active_callbacks)
 
     def test_callback_wrapper_for_unregistered_channel_raises_key_error(self):
         with self.assertRaises(KeyError):
