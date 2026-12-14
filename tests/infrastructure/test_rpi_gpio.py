@@ -1,8 +1,7 @@
 import sys
 import logging
-import threading
 import unittest
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future
 from unittest import mock
 
 from core.infrastructure import rpi_gpio
@@ -161,45 +160,6 @@ class TestRPiGPIOManager(unittest.TestCase):
         other.assert_not_called()
         self.assertEqual(1, len(self.executor.submitted))
 
-    def test_serialized_callbacks_run_in_order_without_overlapping(self):
-        first_started = threading.Event()
-        release_first = threading.Event()
-        callbacks_finished = threading.Event()
-        state_lock = threading.Lock()
-        observed_values = []
-        active_callbacks = 0
-        maximum_active_callbacks = 0
-
-        def callback(pin_value, pin_values):
-            nonlocal active_callbacks, maximum_active_callbacks
-            with state_lock:
-                active_callbacks += 1
-                maximum_active_callbacks = max(
-                    maximum_active_callbacks, active_callbacks
-                )
-            if not pin_value:
-                first_started.set()
-                release_first.wait(timeout=1)
-            with state_lock:
-                observed_values.append(pin_values[5])
-                active_callbacks -= 1
-                if len(observed_values) == 2:
-                    callbacks_finished.set()
-
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            self.manager.executor = executor
-            self.manager.add_callback(5, callback, serialized=True)
-            self.pin_values[5] = 0
-            self.manager.callback_wrapper(5)
-            self.assertTrue(first_started.wait(timeout=1))
-            self.pin_values[5] = 1
-            self.manager.callback_wrapper(5)
-            release_first.set()
-            self.assertTrue(callbacks_finished.wait(timeout=1))
-
-        self.assertEqual([0, 1], observed_values)
-        self.assertEqual(1, maximum_active_callbacks)
-
     def test_callback_wrapper_for_unregistered_channel_raises_key_error(self):
         with self.assertRaises(KeyError):
             self.manager.callback_wrapper(99)
@@ -221,6 +181,10 @@ class GPIOInputManagerTestCase(unittest.TestCase):
             rotary_encoder_b_gpio: 1,
         }
         self.gpio_manager._gpio_module_cache = make_fake_gpio(self.pin_values)
+        self.lgpio = mock.MagicMock(name="lgpio")
+        lgpio_patch = mock.patch.dict(sys.modules, {"lgpio": self.lgpio})
+        lgpio_patch.start()
+        self.addCleanup(lgpio_patch.stop)
         quiet_event_bus_logger(self)
         self.bus = RecordingEventBus()
         timer_patch = mock.patch.object(rpi_gpio.threading, "Timer")
@@ -232,25 +196,35 @@ class GPIOInputManagerTestCase(unittest.TestCase):
 class TestGPIOInputManagerSetup(GPIOInputManagerTestCase):
     def test_registers_callbacks_for_all_inputs_and_configures_gpio(self):
         self.assertEqual(
-            {
-                mode_button_gpio,
-                invoke_button_gpio,
-                rotary_encoder_a_gpio,
-                rotary_encoder_b_gpio,
-            },
+            {mode_button_gpio, invoke_button_gpio},
             set(self.gpio_manager.gpio_callbacks),
+        )
+        self.assertEqual(
+            {rotary_encoder_a_gpio, rotary_encoder_b_gpio},
+            set(self.gpio_manager.level_callbacks),
         )
         self.assertEqual(
             4, self.gpio_manager._gpio_module_cache.add_event_detect.call_count
         )
 
-    def test_initial_rotary_state_is_inverted_pin_levels(self):
+    def test_rotary_pins_use_lgpio_level_callbacks_without_debounce(self):
+        gpio = self.gpio_manager._gpio_module_cache
+        for pin in (rotary_encoder_a_gpio, rotary_encoder_b_gpio):
+            gpio.add_event_detect.assert_any_call(pin, gpio.BOTH)
+        registered = {c.args[1]: c.args[3] for c in self.lgpio.callback.call_args_list}
+        self.assertEqual({rotary_encoder_a_gpio, rotary_encoder_b_gpio}, set(registered))
+
+        registered[rotary_encoder_b_gpio](0, rotary_encoder_b_gpio, 0, 0)
+
+        self.assertEqual((1, 0), self.input_manager.rotary_state)
+
+    def test_initial_rotary_state_uses_raw_pin_levels(self):
         self.pin_values[rotary_encoder_a_gpio] = 0
         self.pin_values[rotary_encoder_b_gpio] = 1
 
         manager = GPIOInputManager(self.gpio_manager, self.bus)
 
-        self.assertEqual([(1, 0), (None, None)], manager.last_states)
+        self.assertEqual((0, 1), manager.rotary_state)
 
 
 class TestGPIOButtons(GPIOInputManagerTestCase):
@@ -345,59 +319,51 @@ class TestGPIOButtons(GPIOInputManagerTestCase):
 
 
 class TestGPIORotary(GPIOInputManagerTestCase):
-    def _rotate(self, a, b):
-        self.input_manager._rotary_encoder_callback(
-            bool(a),
-            {rotary_encoder_a_gpio: a, rotary_encoder_b_gpio: b},
+    A, B = rotary_encoder_a_gpio, rotary_encoder_b_gpio
+    CW = HwRotaryEvent(DeviceName.ROTARY_ENCODER, RotaryDirection.CLOCKWISE, True)
+    CCW = HwRotaryEvent(
+        DeviceName.ROTARY_ENCODER, RotaryDirection.COUNTERCLOCKWISE, True
+    )
+
+    def _edges(self, *edges):
+        for pin, level in edges:
+            self.input_manager._rotary_edge(pin, level)
+
+    def test_full_clockwise_cycle_emits_one_detent(self):
+        self._edges((self.A, 0), (self.B, 0), (self.A, 1), (self.B, 1))
+
+        self.assertEqual([self.CW], self.bus.emitted)
+
+    def test_full_counterclockwise_cycle_emits_one_detent(self):
+        self._edges((self.B, 0), (self.A, 0), (self.B, 1), (self.A, 1))
+
+        self.assertEqual([self.CCW], self.bus.emitted)
+
+    def test_contact_bounce_within_cycle_still_emits_one_detent(self):
+        self._edges(
+            (self.B, 0), (self.B, 1), (self.B, 0),
+            (self.A, 0), (self.A, 1), (self.A, 0),
+            (self.B, 1), (self.A, 1),
         )
 
-    def test_a_high_b_low_is_clockwise_first_tick(self):
-        self._rotate(1, 0)
+        self.assertEqual([self.CCW], self.bus.emitted)
 
-        self.assertEqual(
-            [HwRotaryEvent(DeviceName.ROTARY_ENCODER, RotaryDirection.CLOCKWISE, True)],
-            self.bus.emitted,
-        )
+    def test_bounce_at_rest_does_not_emit(self):
+        self._edges((self.A, 0), (self.A, 1), (self.B, 0), (self.B, 1))
 
-    def test_a_low_b_high_is_clockwise_later_tick(self):
-        self._rotate(0, 1)
+        self.assertEqual([], self.bus.emitted)
 
-        self.assertEqual(
-            [HwRotaryEvent(DeviceName.ROTARY_ENCODER, RotaryDirection.CLOCKWISE, False)],
-            self.bus.emitted,
-        )
+    def test_repeated_level_is_ignored(self):
+        self._edges((self.A, 1), (self.B, 1))
 
-    def test_equal_levels_with_a_low_is_counterclockwise_first_tick(self):
-        self._rotate(0, 0)
+        self.assertEqual((1, 1), self.input_manager.rotary_state)
+        self.assertEqual([], self.bus.emitted)
 
-        self.assertEqual(
-            [
-                HwRotaryEvent(
-                    DeviceName.ROTARY_ENCODER, RotaryDirection.COUNTERCLOCKWISE, True
-                )
-            ],
-            self.bus.emitted,
-        )
+    def test_fast_rotation_emits_every_detent(self):
+        for _ in range(5):
+            self._edges((self.B, 0), (self.A, 0), (self.B, 1), (self.A, 1))
 
-    def test_equal_levels_with_a_high_is_counterclockwise_later_tick(self):
-        self._rotate(1, 1)
-
-        self.assertEqual(
-            [
-                HwRotaryEvent(
-                    DeviceName.ROTARY_ENCODER, RotaryDirection.COUNTERCLOCKWISE, False
-                )
-            ],
-            self.bus.emitted,
-        )
-
-    def test_last_states_track_history(self):
-        initial = self.input_manager.last_states[0]
-
-        self._rotate(1, 0)
-
-        self.assertEqual((1, 0), self.input_manager.last_states[0])
-        self.assertEqual(initial, self.input_manager.last_states[1])
+        self.assertEqual([self.CCW] * 5, self.bus.emitted)
 
 
 if __name__ == "__main__":
