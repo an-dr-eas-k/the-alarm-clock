@@ -181,7 +181,7 @@
       ]
     },
     "tac.core.infrastructure.brightness": {
-      "level": "DEBUG",
+      "level": "INFO",
       "handlers": [
         "lastResort"
       ]
