@@ -142,16 +142,14 @@ class GoOnHardwareTest(ClockAppTestCase):
         )
 
     def test_cleans_up_hardware_after_loop_ends(self):
-        self.container.mcp_manager.return_value.close.side_effect = (
-            lambda: self.order.append("mcp_close")
-        )
         self.container.gpio_manager.return_value.cleanup.side_effect = (
             lambda: self.order.append("gpio_cleanup")
         )
         self.run_go()
 
-        self.assertEqual(self.order[-3:], ["scheduler_shutdown", "mcp_close", "gpio_cleanup"])
+        self.assertEqual(self.order[-2:], ["scheduler_shutdown", "gpio_cleanup"])
         self.assertEqual(self.order.index("loop") + 1, self.order.index("scheduler_shutdown"))
+        self.container.mcp_manager.assert_not_called()
 
 
 class GoInSoftwareModeTest(ClockAppTestCase):
