@@ -8,6 +8,7 @@ from core.infrastructure.brightness_sensor import (
     LIGHT_SENSOR_GPIO,
     MAX_CHARGE_TIME_SECONDS,
     MIN_CHARGE_TIME_SECONDS,
+    PHOTORESISTOR_BRIGHTNESS_GAMMA,
     BH1750BrightnessSensor,
     IBrightnessSensor,
     PhotoresistorBrightnessSensor,
@@ -158,10 +159,17 @@ class TestPhotoresistorBrightnessSensor(unittest.TestCase):
     def test_charge_time_above_maximum_is_clamped_to_dark(self):
         self.assertAlmostEqual(0.0, self._brightness_for(CHARGE_TIMEOUT_SECONDS))
 
-    def test_geometric_mean_charge_time_is_half_bright(self):
+    def test_geometric_mean_charge_time_applies_response_gamma(self):
         mid = math.sqrt(MIN_CHARGE_TIME_SECONDS * MAX_CHARGE_TIME_SECONDS)
 
-        self.assertAlmostEqual(0.5, self._brightness_for(mid))
+        self.assertAlmostEqual(
+            0.5**PHOTORESISTOR_BRIGHTNESS_GAMMA, self._brightness_for(mid)
+        )
+
+    def test_low_light_charge_time_dims_below_full_display_brightness(self):
+        brightness = self._brightness_for(0.000257)
+
+        self.assertLess(brightness, 0.15)
 
     def test_brightness_decreases_monotonically_with_charge_time(self):
         times = [0.0002, 0.0005, 0.001, 0.003, 0.006]
